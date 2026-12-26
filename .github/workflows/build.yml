@@ -220,7 +220,65 @@ jobs:
           $mb = [math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB, 1)
           $msg = "Build output OK: $($files.Count) files, $mb MB, $($plugins.Count) plugin dlls, $($bots.Count) botbase dlls"
           Write-Host "::notice::$msg"
-          "| $msg |" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      # Reports what actually occupies the payload and proves the build is
+      # framework-dependent (no .NET runtime files bundled). Fails if someone
+      # later flips the projects to self-contained without saying so.
+      - name: Analyze build payload
+        id: payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $buildRoot = (Resolve-Path Build).Path
+          $all = @(Get-ChildItem -Path Build -Recurse -File)
+          $totalMb = [math]::Round(($all | Measure-Object Length -Sum).Sum / 1MB, 1)
+
+          $lines = @()
+          $lines += "Payload: $totalMb MB uncompressed, $($all.Count) files"
+          $lines += ""
+          $lines += "| size (MB) | path |"
+          $lines += "| --- | --- |"
+          $all | Sort-Object Length -Descending | Select-Object -First 12 | ForEach-Object {
+            $rel = $_.FullName.Substring($buildRoot.Length + 1)
+            $lines += ("| {0} | ``{1}`` |" -f [math]::Round($_.Length / 1MB, 2), $rel)
+          }
+          $lines += ""
+          Get-ChildItem -Path Build -Directory | ForEach-Object {
+            $s = (Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum).Sum
+            $lines += ("| {0} | ``{1}\`` (folder total) |" -f [math]::Round($s / 1MB, 1), $_.Name)
+          }
+
+          Write-Host "::group::Payload breakdown"
+          $lines | ForEach-Object { Write-Host $_ }
+          Write-Host "::endgroup::"
+
+          # --- self-contained guard: the .NET runtime must NOT be inside Build ---
+          $runtimeMarkers = @(Get-ChildItem -Path Build -Recurse -File -Include `
+            coreclr.dll, hostfxr.dll, hostpolicy.dll, clrjit.dll, System.Private.CoreLib.dll)
+          $systemDlls = @(Get-ChildItem -Path Build -File -Filter "System.*.dll")
+          if ($runtimeMarkers.Count -gt 0) {
+            Write-Host "::error::Bundled .NET runtime detected in Build\: $($runtimeMarkers.Name -join ', '). The build must stay framework-dependent."
+            exit 1
+          }
+
+          $frameworks = "none"
+          foreach ($rc in @("OasisBot-Manager", "OasisBot", "OasisBot-CLI")) {
+            $path = Join-Path "Build" "$rc.runtimeconfig.json"
+            if (-not (Test-Path $path)) { continue }
+            $opts = (Get-Content $path -Raw | ConvertFrom-Json).runtimeOptions
+            $fx = @()
+            if ($opts.frameworks) { $fx = @($opts.frameworks | ForEach-Object { "$($_.name) $($_.version)" }) }
+            elseif ($opts.framework) { $fx = @("$($opts.framework.name) $($opts.framework.version)") }
+            Write-Host "$rc.runtimeconfig.json framework(s): $($fx -join ' + ')"
+            if ($fx.Count -gt 0 -and $frameworks -eq "none") { $frameworks = ($fx -join ' + ') }
+          }
+
+          "self_contained=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "uncompressed_mb=$totalMb" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "framework=$frameworks" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          Write-Host "::notice::framework-dependent build: 0 runtime files bundled (System.*.dll in Build\ = $($systemDlls.Count)). Needs the installed shared runtime: $frameworks"
+          ($lines -join [Environment]::NewLine) | Set-Content -Path payload-summary.md -Encoding utf8
 
       - name: Package portable build
         shell: pwsh
@@ -279,24 +337,40 @@ jobs:
             Write-Host "::notice::installer: $($setup.Name) ($mb MB) sha256=$hash"
           }
 
-      - name: Upload build artifacts
+      # Two separate artifacts on purpose: the setup.exe already contains the same
+      # payload as the portable zip, so bundling them together doubles the download.
+      - name: Upload portable artifact
         uses: actions/upload-artifact@v4
         with:
-          name: OasisBot-${{ steps.version.outputs.version }}-windows-x86
+          name: OasisBot-${{ steps.version.outputs.version }}-portable
           path: |
             OasisBot-Portable-*.zip
-            OasisBot-Setup-*.exe
             SHA256SUMS.txt
             Build/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload installer artifact
+        if: ${{ env.BUILD_INSTALLER == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: OasisBot-${{ steps.version.outputs.version }}-installer
+          path: OasisBot-Setup-*.exe
           if-no-files-found: warn
           retention-days: 30
 
       - name: Write build summary
         shell: pwsh
+        env:
+          UNCOMPRESSED_MB: ${{ steps.payload.outputs.uncompressed_mb }}
+          FRAMEWORK: ${{ steps.payload.outputs.framework }}
         run: |
           $version = "${{ steps.version.outputs.version }}"
           $lines = @()
           $lines += "## OasisBot $version ($env:CONFIGURATION|x86)"
+          $lines += ""
+          $lines += "- **Framework-dependent** (not standalone): no .NET runtime is shipped inside the build — `$UNCOMPRESSED_MB MB` of payload is app + assets only."
+          $lines += "- Requires the installed shared runtime: ``$env:FRAMEWORK``"
           $lines += ""
           $lines += "| file | size | sha256 |"
           $lines += "| --- | --- | --- |"
@@ -313,6 +387,14 @@ jobs:
           if ($exe) { $lines += "Executables in Build\:"; $lines += $exe }
           $lines += ""
           $lines += "Run: [$env:GITHUB_RUN_ID]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)"
+          if (Test-Path payload-summary.md) {
+            $lines += ""
+            $lines += "<details><summary>Payload breakdown (largest files and folders)</summary>"
+            $lines += ""
+            $lines += @(Get-Content payload-summary.md)
+            $lines += ""
+            $lines += "</details>"
+          }
           $lines -join [Environment]::NewLine | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Publish GitHub Release
