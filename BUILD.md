@@ -125,8 +125,9 @@ accounts you care about. Details in `README.md` ("BEWARE").
 
 | run | commit | outputs | SHA-256 |
 | --- | --- | --- | --- |
-| [51955499393](https://github.com/bnmyasser54-boop/newRs-bot/actions/runs/51955499393) | `f0c23c6` | `OasisBot-Portable-2.10.1-ci.4+f0c23c6.zip` (36 MB) | `30d1f5a83acbeee8d60d55e11a2645c02cff108f960560427271b7a45e713923` |
-| | | `OasisBot-Setup-2.10.1.exe` (34.3 MB) | `1f99da65e8530a3ab82ce6336e7312c297ed35f3c64551c374e731dc7c4db2d2` |
+| [51955830589](https://github.com/bnmyasser54-boop/newRs-bot/actions/runs/51955830589) | `39e378d` | `OasisBot-Portable-2.10.1-ci.5+39e378d.zip` (36 MB) | `998bd1fa6430cb294e344ff5f26dd119a6a0ff5c988344294d2539579b0d02be` |
+| | | `OasisBot-Setup-2.10.1-ci.5+39e378d.exe` (34.3 MB) | `7140425000705e25f6649bd9070bc18987b08f52caedfdd1ea268861090b875b` |
+| [51955499393](https://github.com/bnmyasser54-boop/newRs-bot/actions/runs/51955499393) | `f0c23c6` | first green run: zip `2.10.1-ci.4` (36 MB) + installer `2.10.1` (34.3 MB) | `30d1f5a83acbeee8d60d55e11a2645c02cff108f960560427271b7a45e713923` / `1f99da65e8530a3ab82ce6336e7312c297ed35f3c64551c374e731dc7c4db2d2` |
 
 The build job needs ~4 minutes on `windows-latest`: 25 managed projects plus the
 Win32 `XigncodeHost` native target compile, the dashboard is deployed, the
