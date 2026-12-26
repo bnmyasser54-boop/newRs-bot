@@ -198,6 +198,8 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
           "$hash  $zip" | Set-Content -Path "SHA256SUMS.txt" -Encoding ascii
           Get-Content "SHA256SUMS.txt"
+          $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+          Write-Host "::notice::portable: $zip ($mb MB) sha256=$hash"
 
       - name: Build installer (Inno Setup)
         if: ${{ env.BUILD_INSTALLER == 'true' }}
@@ -226,6 +228,8 @@ jobs:
           if ($setup) {
             $hash = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLower()
             "$hash  $($setup.Name)" | Add-Content -Path "SHA256SUMS.txt" -Encoding ascii
+            $mb = [math]::Round($setup.Length / 1MB, 1)
+            Write-Host "::notice::installer: $($setup.Name) ($mb MB) sha256=$hash"
           }
 
       - name: Upload build artifacts
@@ -239,6 +243,30 @@ jobs:
             Build/BUILD-INFO.txt
           if-no-files-found: warn
           retention-days: 30
+
+      - name: Write build summary
+        shell: pwsh
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $lines = @()
+          $lines += "## OasisBot $version ($env:CONFIGURATION|x86)"
+          $lines += ""
+          $lines += "| file | size | sha256 |"
+          $lines += "| --- | --- | --- |"
+          Get-Content "SHA256SUMS.txt" | ForEach-Object {
+            $parts = $_ -split '\s+'
+            if ($parts.Count -ge 2) {
+              $item = Get-Item $parts[1] -ErrorAction SilentlyContinue
+              $size = if ($item) { "$([math]::Round($item.Length / 1MB, 1)) MB" } else { "?" }
+              $lines += "| ``$($parts[1])`` | $size | ``$($parts[0])`` |"
+            }
+          }
+          $lines += ""
+          $exe = @(Get-ChildItem -Path Build -Filter *.exe -File -ErrorAction SilentlyContinue | ForEach-Object { "- ``$($_.Name)``" })
+          if ($exe) { $lines += "Executables in Build\:"; $lines += $exe }
+          $lines += ""
+          $lines += "Run: [$env:GITHUB_RUN_ID]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)"
+          $lines -join [Environment]::NewLine | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Publish GitHub Release
         if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true' }}

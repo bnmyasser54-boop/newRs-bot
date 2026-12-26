@@ -25,13 +25,18 @@ build is always produced by a Windows runner.
 Workflow: [`.github/workflows/build.yml`](.github/workflows/build.yml) — name **Build**.
 
 1. Open the repository on GitHub → **Actions** → **Build** → **Run workflow**.
+   (A plain `git push` to `main`, `v3` or `arena/**` runs the same pipeline
+   automatically; `pull_request` builds without the installer.)
 2. Choose the inputs:
    - `configuration`: `Release` (default) or `Debug`
-   - `build_installer`: also compile `OasisBot-Setup-<version>.exe` with Inno Setup
+   - `build_installer`: keep `true` to also compile `OasisBot-Setup-<version>.exe`
+     with Inno Setup (`false` skips it)
    - `publish_release`: also create a **prerelease** on GitHub holding the zips
 3. Wait for the job, then grab the output:
-   - **Artifacts** section of the run: `OasisBot-Portable-<version>` (zip + `SHA256SUMS.txt` + `Build/BUILD-INFO.txt`)
-   - or, if `publish_release` was ticked, the release page has permanent links.
+   - **Artifacts** of the run: `OasisBot-<version>-windows-x86` — portable zip,
+     installer, `SHA256SUMS.txt`, `Build/BUILD-INFO.txt`
+   - the run's **Summary** tab lists every file with size and SHA-256
+   - if `publish_release` was ticked, the release page has permanent links
 
 What the workflow does, in order:
 
@@ -41,13 +46,14 @@ msbuild OasisBot.sln               /p:Configuration=<cfg> /p:Platform=x86
 msbuild XigncodeHost.vcxproj       /p:Configuration=<cfg> /p:Platform=Win32
 copy Application/Manager/wwwroot -> Build/wwwroot (+ pinned lucide.min.js)
 stamp Build/BUILD-INFO.txt, zip Build/ -> OasisBot-Portable-<version>.zip, SHA-256
-[optional] ISCC scripts/OasisBot.iss -> OasisBot-Setup-<version>.exe
+ISCC scripts/OasisBot.iss -> OasisBot-Setup-<version>.exe   [unless opted out]
+upload one combined artifact + job summary with checksums
 [optional] gh release create ci-<version> --prerelease
 ```
 
-`push`/`pull_request` on `main` or `v3` also build (no installer, no release) so
-the branch never silently breaks. If a build fails, download the `build-log`
-artifact — it is MSBuild's `build.log`.
+Compiler errors are turned into annotations on the run page (`: error CS…`,
+`error LNK…`), and a failing run uploads the `build-log` artifact containing
+MSBuild's console output for `build.log` / `xigncode.log`.
 
 ## 2. Local build on Windows
 
