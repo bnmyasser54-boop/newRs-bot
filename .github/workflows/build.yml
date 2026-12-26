@@ -252,6 +252,18 @@ jobs:
           $lines | ForEach-Object { Write-Host $_ }
           Write-Host "::endgroup::"
 
+          # Annotations are queryable via the API, unlike the job summary body.
+          $all | Sort-Object Length -Descending | Select-Object -First 6 | ForEach-Object {
+            $rel = $_.FullName.Substring($buildRoot.Length + 1)
+            Write-Host ("::notice::largest: {0} MB -> {1}" -f [math]::Round($_.Length / 1MB, 1), $rel)
+          }
+          Get-ChildItem -Path Build -Directory | ForEach-Object {
+            $s2 = (Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum).Sum
+            if ($s2 -gt 3MB) {
+              Write-Host ("::notice::folder: {0} MB -> Build\{1}" -f [math]::Round($s2 / 1MB, 1), $_.Name)
+            }
+          }
+
           # --- self-contained guard: the .NET runtime must NOT be inside Build ---
           $runtimeMarkers = @(Get-ChildItem -Path Build -Recurse -File -Include `
             coreclr.dll, hostfxr.dll, hostpolicy.dll, clrjit.dll, System.Private.CoreLib.dll)
