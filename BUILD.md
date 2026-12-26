@@ -120,3 +120,22 @@ The upstream branch states plainly that it is experimental — no migrations, no
 login encryption, and views for Alchemy/Trade/Lure/Quest/ServerInfo are not
 implemented yet. Treat the output as a development build, and keep it away from
 accounts you care about. Details in `README.md` ("BEWARE").
+
+## Verified builds from this pipeline
+
+| run | commit | outputs | SHA-256 |
+| --- | --- | --- | --- |
+| [51955499393](https://github.com/bnmyasser54-boop/newRs-bot/actions/runs/51955499393) | `f0c23c6` | `OasisBot-Portable-2.10.1-ci.4+f0c23c6.zip` (36 MB) | `30d1f5a83acbeee8d60d55e11a2645c02cff108f960560427271b7a45e713923` |
+| | | `OasisBot-Setup-2.10.1.exe` (34.3 MB) | `1f99da65e8530a3ab82ce6336e7312c297ed35f3c64551c374e731dc7c4db2d2` |
+
+The build job needs ~4 minutes on `windows-latest`: 25 managed projects plus the
+Win32 `XigncodeHost` native target compile, the dashboard is deployed, the
+embedded Windows CPython runtime and `navigation_linkage.json` are fetched by the
+build targets, and everything is zipped from `Build\`.
+
+> The sandbox this repository was assembled in has no outbound access to
+> `nuget.org`, `dot.net` or `api.nuget.org`, and no .NET SDK can be installed
+> there, so compiling locally in that environment is impossible — that is why the
+> build runs on GitHub's Windows runners and why raw job logs
+> (`*.blob.core.windows.net`) are not retrievable from it either. Compiler errors
+> are therefore surfaced as run annotations instead.

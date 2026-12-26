@@ -220,6 +220,18 @@ jobs:
           & $iscc "scripts/OasisBot.iss"
           if ($LASTEXITCODE -ne 0) { Write-Error "Installer compilation failed."; exit $LASTEXITCODE }
 
+          # scripts/OasisBot.iss stamps the bare app version, so two CI builds would
+          # collide on the same file name. Rename the produced setup to the CI version.
+          $setup = Get-ChildItem -Filter "OasisBot-Setup-*.exe" -File | Select-Object -First 1
+          if ($setup -and $setup.Name -notlike "*ci.*") {
+            $target = "OasisBot-Setup-${{ steps.version.outputs.version }}.exe"
+            if ($setup.Name -ne $target) {
+              if (Test-Path $target) { Remove-Item $target -Force }
+              Rename-Item -LiteralPath $setup.FullName -NewName $target
+              Write-Host "Renamed installer to $target"
+            }
+          }
+
       - name: Hash installer
         if: ${{ env.BUILD_INSTALLER == 'true' }}
         shell: pwsh
