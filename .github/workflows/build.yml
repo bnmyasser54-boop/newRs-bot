@@ -17,6 +17,11 @@ on:
         options:
           - Release
           - Debug
+      prune_native_assets:
+        description: "Drop non win-x86/win native assets from Build\runtimes (smaller build)"
+        required: true
+        type: boolean
+        default: true
       build_installer:
         description: "Also build the Inno Setup installer"
         required: true
@@ -292,6 +297,90 @@ jobs:
           Write-Host "::notice::framework-dependent build: 0 runtime files bundled (System.*.dll in Build\ = $($systemDlls.Count)). Needs the installed shared runtime: $frameworks"
           ($lines -join [Environment]::NewLine) | Set-Content -Path payload-summary.md -Encoding utf8
 
+      # NuGet copies native assets for EVERY runtime identifier the packages ship
+      # (osx, linux, win-x64, win-arm64, browser, ...). The app is a 32-bit Windows
+      # process, so only win-x86/win can ever be loaded. Drop the rest.
+      # This does not touch any project file; it prunes the build output only.
+      - name: Prune foreign native assets
+        id: prune
+        env:
+          PRUNE: ${{ github.event.inputs.prune_native_assets != 'false' }}
+        shell: pwsh
+        run: |
+          $keep = @("win-x86", "win")
+          $rtRoot = Join-Path "Build" "runtimes"
+          if ($env:PRUNE -eq "false") {
+            Write-Host "Pruning disabled by input; keeping all RID folders."
+            "skipped=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            exit 0
+          }
+          $before = (Get-ChildItem $rtRoot -Recurse -File | Measure-Object Length -Sum).Sum
+          $totalBefore = [math]::Round((Get-ChildItem Build -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
+          $dropped = @()
+          Get-ChildItem $rtRoot -Directory | Where-Object { $keep -notcontains $_.Name } | ForEach-Object {
+            $size = (Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum).Sum
+            $dropped += "{0} ({1} MB)" -f $_.Name, [math]::Round($size / 1MB, 1)
+            Remove-Item $_.FullName -Recurse -Force
+          }
+          Get-ChildItem $rtRoot -Recurse -Directory | Where-Object {
+            @(Get-ChildItem $_.FullName -Recurse -File).Count -eq 0
+          } | Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
+          $after = (Get-ChildItem $rtRoot -Recurse -File | Measure-Object Length -Sum).Sum
+          $freed = [math]::Round(($before - $after) / 1MB, 1)
+          "freed_mb=$freed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $kept = @(Get-ChildItem $rtRoot -Directory | ForEach-Object { $_.Name }) -join ", "
+          $totalAfter = [math]::Round((Get-ChildItem Build -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
+          "total_mb_before=$totalBefore" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "total_mb_after=$totalAfter" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "::notice::pruned runtimes\: freed $freed MB, Build is now $totalAfter MB (kept: $kept | removed: $($dropped -join ', '))"
+
+      # Real x86 smoke test on the pruned output: boot the shipped Manager and talk
+      # to its dashboard/API. Fails the build if pruning broke startup.
+      - name: Smoke test the pruned build
+        id: smoke
+        shell: pwsh
+        run: |
+          $exe = "Build\OasisBot-Manager.exe"
+          $proc = Start-Process -FilePath (Join-Path (Get-Location) $exe) -WorkingDirectory "Build" -PassThru
+          $ok = $false
+          $clients = "n/a"
+          $plugins = "n/a"
+          for ($i = 0; $i -lt 40; $i++) {
+            Start-Sleep -Seconds 2
+            try {
+              $root = Invoke-WebRequest -Uri "http://127.0.0.1:1337/" -UseBasicParsing -TimeoutSec 5
+              $c = Invoke-RestMethod -Uri "http://127.0.0.1:1337/v1/clients" -TimeoutSec 5
+              $p = Invoke-RestMethod -Uri "http://127.0.0.1:1337/v1/manager/plugins" -TimeoutSec 5
+              $clients = if ($c) { @($c).Count } else { 0 }
+              $plugins = if ($p) { @($p).Count } else { 0 }
+              if ($root.StatusCode -eq 200) { $ok = $true; break }
+            } catch {
+              if (-not (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue)) { break }
+            }
+          }
+          try {
+            Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:1337/v1/shutdown" -ContentType "application/json" -Body "{}" -TimeoutSec 10 | Out-Null
+          } catch { }
+          Wait-Process -Id $proc.Id -Timeout 20 -ErrorAction SilentlyContinue
+          if (Get-Process -Id $proc.Id -ErrorAction SilentlyContinue) { Stop-Process -Id $proc.Id -Force }
+
+          if (-not $ok) {
+            Write-Host "::error::OasisBot-Manager.exe did not serve the dashboard on :1337 after pruning. Build output is not self-consistent."
+            exit 1
+          }
+          Write-Host "::notice::smoke: pruned build booted, dashboard HTTP 200, clients=$clients, plugins=$plugins"
+
+          # The smoke run creates runtime state; never ship it inside the portable build.
+          foreach ($leak in @("Build\User", "Build\Logs")) {
+            if (Test-Path $leak) { Remove-Item $leak -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          $strays = @(Get-ChildItem -Path Build -Recurse -File -Include *.log,*.db,*.db-* -ErrorAction SilentlyContinue)
+          if ($strays.Count -gt 0) {
+            Write-Host "removing smoke-run leftovers: $($strays.Name -join ', ')"
+            $strays | Remove-Item -Force -ErrorAction SilentlyContinue
+          }
+          "leftover_dirs=$(if (Test-Path 'Build\User') {'user'} else {'none'})" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
       - name: Package portable build
         shell: pwsh
         run: |
@@ -376,13 +465,17 @@ jobs:
         env:
           UNCOMPRESSED_MB: ${{ steps.payload.outputs.uncompressed_mb }}
           FRAMEWORK: ${{ steps.payload.outputs.framework }}
+          MB_BEFORE: ${{ steps.prune.outputs.total_mb_before }}
+          MB_AFTER: ${{ steps.prune.outputs.total_mb_after }}
+          FREED: ${{ steps.prune.outputs.freed_mb }}
         run: |
           $version = "${{ steps.version.outputs.version }}"
           $lines = @()
           $lines += "## OasisBot $version ($env:CONFIGURATION|x86)"
           $lines += ""
           $lines += "- **Framework-dependent** (not standalone): no .NET runtime is shipped inside the build — `$UNCOMPRESSED_MB MB` of payload is app + assets only."
-          $lines += "- Requires the installed shared runtime: ``$env:FRAMEWORK``"
+          $lines += "- Requires the installed shared runtime: ``$env:FRAMEWORK`` — nothing is embedded, install it once per machine."
+          $lines += "- Native assets pruned to win-x86: ``$env:MB_BEFORE MB -> $env:MB_AFTER MB`` (``$env:FREED MB`` of osx/linux/win-x64/win-arm64 binaries dropped)."
           $lines += ""
           $lines += "| file | size | sha256 |"
           $lines += "| --- | --- | --- |"
