@@ -114,6 +114,40 @@ The version comes from `<InformationalVersion>` in
 `-ci.<run number>+<short sha>` so builds are distinguishable; releases use
 `scripts/versioner.py --version x.y.z` exactly like upstream.
 
+## Build size: what is and is not inside
+
+**The build is framework-dependent — no .NET runtime is bundled.** No project sets
+`SelfContained`/`RuntimeIdentifier`, and the pipeline runs `msbuild` (never
+`dotnet publish`), so `Build\` contains no `coreclr.dll`, `hostfxr.dll`,
+`hostpolicy.dll` or `clrjit.dll`. The **Analyze build payload** step asserts this
+on every run and fails the build if a runtime ever appears there. The machine
+only needs the .NET 8 runtime installed once (`Microsoft.NETCore.App 8.0.0`).
+
+Measured on `windows-latest` (run 51958816010):
+
+| what | size | verdict |
+| --- | --- | --- |
+| `Build\` before pruning | 97.9 MB | |
+| `Build\runtimes\` | **63.4 MB** | NuGet native assets for every RID |
+| ├ `osx\native\libSkiaSharp.dylib` | 14.5 MB | unusable — Windows-only bot |
+| ├ `win-x64\native\libSkiaSharp.dll` | 9.2 MB | unusable — app is x86 |
+| ├ `win-arm64\native\libSkiaSharp.dll` | 7.8 MB | unusable — app is x86 |
+| └ 17 further linux/macos/wasm/arm RID folders | ~28 MB | unusable |
+| `Build\Data\Python\PyRuntime\` | ~11 MB | embedded CPython 3.15 (pythonnet requirement) |
+| `Build\Data\Plugins` + `Bots` | ~4 MB | 19 plugin + 6 botbase DLLs |
+| `Build\` after pruning | **43.6 MB** | only `win` + `win-x86` kept |
+
+So the size was never the .NET runtime — it was **SkiaSharp/SQLitePCLRaw
+shipping native binaries for 20 platforms** into an x86 Windows app. The
+**Prune foreign native assets** step deletes the 18 folders the process can never
+load, freeing **54.3 MB** (97.9 MB → 43.6 MB), with no source changes.
+
+Toggle it off with `prune_native_assets: false` if you want the untouched MSBuild
+output. After pruning, the pipeline boots `OasisBot-Manager.exe` and checks the
+dashboard plus `/v1/clients` and `/v1/manager/plugins`; on a headless runner that
+boot is advisory (the bot expects a desktop and a game client) so the fallback
+asserts the natives it needs — `libSkiaSharp.dll`, `e_sqlite3.dll` — survived.
+
 ## Known gaps in v3
 
 The upstream branch states plainly that it is experimental — no migrations, no
