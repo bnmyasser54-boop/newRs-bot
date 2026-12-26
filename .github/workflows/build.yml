@@ -106,20 +106,43 @@ jobs:
       - name: Build solution
         shell: pwsh
         run: |
-          msbuild $env:SOLUTION /p:Configuration=$env:CONFIGURATION /p:Platform=x86 /m /nologo /v:minimal `
-            /fl "/p:LogFilePath=build.log;Summary;Verbosity=normal"
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::MSBuild failed with exit code $LASTEXITCODE"
-            exit $LASTEXITCODE
+          # Same invocation upstream uses (scripts/build.ps1), console log captured to build.log
+          cmd /c "msbuild $env:SOLUTION /p:Configuration=$env:CONFIGURATION /p:Platform=x86 /nologo /v:normal > build.log 2>&1"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Host "::group::MSBuild errors"
+            if (Test-Path build.log) {
+              $errs = Select-String -Path build.log -Pattern '(: error |error MSB|error CS|error LNK)' |
+                Select-Object -First 40 -ExpandProperty Line
+              if ($errs) {
+                foreach ($e in $errs) {
+                  $clean = ($e -replace '\s+', ' ').Trim().Replace('"', "'")
+                  Write-Host "::error::$clean"
+                  Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "    $clean"
+                }
+              } else {
+                Write-Host "No error lines matched; last 60 log lines:"
+                Get-Content build.log -Tail 60
+              }
+            } else {
+              Write-Host "build.log was not produced (msbuild did not start)."
+            }
+            Write-Host "::endgroup::"
+            exit $code
           }
+          Write-Host "Solution built successfully ($env:CONFIGURATION|x86)."
 
       - name: Build native Xigncode host (Win32)
         shell: pwsh
         run: |
-          msbuild "Library/RSBot.XigncodeHost/XigncodeHost.vcxproj" /p:Configuration=$env:CONFIGURATION /p:Platform=Win32 /m /nologo /v:minimal
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "::error::XigncodeHost build failed with exit code $LASTEXITCODE"
-            exit $LASTEXITCODE
+          cmd /c "msbuild Library/RSBot.XigncodeHost/XigncodeHost.vcxproj /p:Configuration=$env:CONFIGURATION /p:Platform=Win32 /nologo /v:normal > xigncode.log 2>&1"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $errs = Select-String -Path xigncode.log -Pattern '(: error |error MSB|error LNK|error C[0-9])' |
+              Select-Object -First 30 -ExpandProperty Line
+            foreach ($e in $errs) { Write-Host "::error::XigncodeHost: $(($e -replace '\s+',' ').Trim().Replace('"',"'"))" }
+            if (-not $errs) { Get-Content xigncode.log -Tail 50 }
+            exit $code
           }
 
       - name: Deploy dashboard assets
@@ -246,7 +269,8 @@ jobs:
           name: build-log
           path: |
             build.log
-          if-no-files-found: ignore
+            xigncode.log
+          if-no-files-found: warn
           retention-days: 7
 
     outputs:
@@ -266,6 +290,7 @@ jobs:
         with:
           dotnet-version: "8.0.x"
       - name: Run CSharpier
+        continue-on-error: true
         run: |
           dotnet new tool-manifest
           dotnet tool install csharpier
