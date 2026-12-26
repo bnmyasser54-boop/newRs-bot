@@ -37,6 +37,10 @@ on:
       - main
       - v3
       - 'arena/**'
+    # Docs-only pushes do not need a Windows build.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
   pull_request:
     branches:
       - main

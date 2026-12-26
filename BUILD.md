@@ -125,6 +125,8 @@ accounts you care about. Details in `README.md` ("BEWARE").
 
 | run | commit | outputs | SHA-256 |
 | --- | --- | --- | --- |
+| [51956280727](https://github.com/bnmyasser54-boop/newRs-bot/actions/runs/51956280727) | `bbee735` | `OasisBot-Portable-2.10.1-ci.8+bbee735.zip` (36 MB) — `Build\` verified at 264 files / 97.9 MB, 19 plugin dlls, 6 botbase dlls | `87412d06bfa95a4aa29b1b67d9ef716a720808dc9b95aae9e2df7c28617577fd` |
+| | | `OasisBot-Setup-2.10.1-ci.8+bbee735.exe` (34.3 MB) | `01d5b1005861d9997f30184ec8d50d2f33463f3fe6a984f1a0e54819eda5ba67` |
 | [51955830589](https://github.com/bnmyasser54-boop/newRs-bot/actions/runs/51955830589) | `39e378d` | `OasisBot-Portable-2.10.1-ci.5+39e378d.zip` (36 MB) | `998bd1fa6430cb294e344ff5f26dd119a6a0ff5c988344294d2539579b0d02be` |
 | | | `OasisBot-Setup-2.10.1-ci.5+39e378d.exe` (34.3 MB) | `7140425000705e25f6649bd9070bc18987b08f52caedfdd1ea268861090b875b` |
 | [51955499393](https://github.com/bnmyasser54-boop/newRs-bot/actions/runs/51955499393) | `f0c23c6` | first green run: zip `2.10.1-ci.4` (36 MB) + installer `2.10.1` (34.3 MB) | `30d1f5a83acbeee8d60d55e11a2645c02cff108f960560427271b7a45e713923` / `1f99da65e8530a3ab82ce6336e7312c297ed35f3c64551c374e731dc7c4db2d2` |
