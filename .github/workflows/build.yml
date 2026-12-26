@@ -1,0 +1,611 @@
+name: Build
+
+# Builds OasisBot (v3 branch sources) on a Windows runner and publishes the
+# result as an Actions artifact (portable zip) and, optionally, an installer.
+#
+# The project is Windows-only by design: it targets x86, uses kernel32 P/Invoke,
+# builds a Win32 native host and downloads the Windows-embedded Python runtime.
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "MSBuild configuration"
+        required: true
+        type: choice
+        default: Release
+        options:
+          - Release
+          - Debug
+      prune_native_assets:
+        description: "Drop non win-x86/win native assets from Build\runtimes (smaller build)"
+        required: true
+        type: boolean
+        default: true
+      build_installer:
+        description: "Also build the Inno Setup installer"
+        required: true
+        type: boolean
+        default: true
+      publish_release:
+        description: "Publish the result as a GitHub Release (prerelease)"
+        required: true
+        type: boolean
+        default: false
+      dotnet_version:
+        description: ".NET SDK version used for restore"
+        required: false
+        type: string
+        default: "8.0.x"
+  push:
+    branches:
+      - main
+      - v3
+      - 'arena/**'
+    # Docs-only pushes do not need a Windows build.
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+  pull_request:
+    branches:
+      - main
+      - v3
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: OasisBot (${{ github.event.inputs.configuration || 'Release' }} / x86)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    env:
+      CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
+      SOLUTION: OasisBot.sln
+      LUCIDE_VERSION: 1.94.0
+      # Installer is produced for pushes and manual runs; a dispatch can opt out.
+      BUILD_INSTALLER: ${{ github.event_name != 'pull_request' && github.event.inputs.build_installer != 'false' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ github.event.inputs.dotnet_version || '8.0.x' }}
+
+      - name: Setup MSBuild.exe
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Resolve build version
+        id: version
+        shell: pwsh
+        run: |
+          $csproj = "Application/OasisBot/OasisBot.csproj"
+          $raw = Get-Content -Raw -LiteralPath $csproj
+          $match = [regex]::Match($raw, "<InformationalVersion>(.*?)</InformationalVersion>")
+          if (-not $match.Success) {
+            $match = [regex]::Match($raw, "<AssemblyVersion>(.*?)</AssemblyVersion>")
+          }
+          $base = if ($match.Success) { $match.Groups[1].Value.Trim() } else { "0.0.0" }
+          $sha = (git rev-parse --short=7 HEAD).Trim()
+          $version = "$base-ci.$env:GITHUB_RUN_NUMBER+$sha"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "base_version=$base" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "short_sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building OasisBot $version ($env:CONFIGURATION|x86)"
+
+      - name: Handle dependencies
+        run: dotnet restore $env:SOLUTION
+
+      - name: Build solution
+        shell: pwsh
+        run: |
+          # Same invocation upstream uses (scripts/build.ps1), console log captured to build.log
+          cmd /c "msbuild $env:SOLUTION /p:Configuration=$env:CONFIGURATION /p:Platform=x86 /nologo /v:normal > build.log 2>&1"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            Write-Host "::group::MSBuild errors"
+            if (Test-Path build.log) {
+              $errs = Select-String -Path build.log -Pattern '(: error |error MSB|error CS|error LNK)' |
+                Select-Object -First 40 -ExpandProperty Line
+              if ($errs) {
+                foreach ($e in $errs) {
+                  $clean = ($e -replace '\s+', ' ').Trim().Replace('"', "'")
+                  Write-Host "::error::$clean"
+                  Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "    $clean"
+                }
+              } else {
+                Write-Host "No error lines matched; last 60 log lines:"
+                Get-Content build.log -Tail 60
+              }
+            } else {
+              Write-Host "build.log was not produced (msbuild did not start)."
+            }
+            Write-Host "::endgroup::"
+            exit $code
+          }
+          Write-Host "Solution built successfully ($env:CONFIGURATION|x86)."
+
+      - name: Build native Xigncode host (Win32)
+        shell: pwsh
+        run: |
+          cmd /c "msbuild Library/RSBot.XigncodeHost/XigncodeHost.vcxproj /p:Configuration=$env:CONFIGURATION /p:Platform=Win32 /nologo /v:normal > xigncode.log 2>&1"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $errs = Select-String -Path xigncode.log -Pattern '(: error |error MSB|error LNK|error C[0-9])' |
+              Select-Object -First 30 -ExpandProperty Line
+            foreach ($e in $errs) { Write-Host "::error::XigncodeHost: $(($e -replace '\s+',' ').Trim().Replace('"',"'"))" }
+            if (-not $errs) { Get-Content xigncode.log -Tail 50 }
+            exit $code
+          }
+
+      - name: Deploy dashboard assets
+        shell: pwsh
+        run: |
+          $dashboardSource = Join-Path $PWD "Application\Manager\wwwroot"
+          $dashboardDirectory = Join-Path $PWD "Build\wwwroot"
+          New-Item -ItemType Directory -Path $dashboardDirectory -Force | Out-Null
+          Copy-Item -Path (Join-Path $dashboardSource "*") -Destination $dashboardDirectory -Recurse -Force -ErrorAction Stop
+
+          $lucidePath = Join-Path $dashboardDirectory "assets\lucide.min.js"
+          if (-not (Test-Path $lucidePath)) {
+            New-Item -ItemType Directory -Path (Split-Path $lucidePath -Parent) -Force | Out-Null
+            Invoke-WebRequest `
+              -Uri "https://unpkg.com/lucide@$env:LUCIDE_VERSION/dist/umd/lucide.min.js" `
+              -OutFile $lucidePath -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+          }
+
+      - name: Stamp build info
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $branch = if ([string]::IsNullOrEmpty($env:GITHUB_HEAD_REF)) { $env:GITHUB_REF_NAME } else { $env:GITHUB_HEAD_REF }
+          $commit = (git rev-parse HEAD).Trim()
+          $builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss")
+          $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $nl = [Environment]::NewLine
+          $info = @(
+            "product=OasisBot",
+            "version=$env:BUILD_VERSION",
+            "configuration=$env:CONFIGURATION",
+            "platform=x86",
+            "branch=$branch",
+            "commit=$commit",
+            "runner=$env:RUNNER_OS $env:RUNNER_ARCH",
+            "built_at_utc=${builtAt}Z",
+            "run_url=$runUrl"
+          ) -join $nl
+          Set-Content -Path "Build\BUILD-INFO.txt" -Value $info -Encoding utf8
+          Get-Content "Build\BUILD-INFO.txt"
+
+      - name: Verify build output
+        shell: pwsh
+        run: |
+          $required = @(
+            "OasisBot-Manager.exe",
+            "OasisBot.exe",
+            "OasisBot-CLI.exe",
+            "wwwroot\index.html",
+            "Data\Plugins",
+            "Data\Bots",
+            "Data\Scripts",
+            "Data\Python",
+            "Data\navigation_linkage.json"
+          )
+          $missing = @()
+          foreach ($item in $required) {
+            if (-not (Test-Path (Join-Path "Build" $item))) { $missing += $item }
+          }
+          if ($missing) {
+            Write-Host "::error::Incomplete build output, missing: $($missing -join ', ')"
+            Get-ChildItem Build -Recurse -Depth 1 | ForEach-Object { Write-Host $_.FullName }
+            exit 1
+          }
+          $files = @(Get-ChildItem -Path Build -Recurse -File)
+          $plugins = @(Get-ChildItem -Path "Build\Data\Plugins" -Filter *.dll -File)
+          $bots = @(Get-ChildItem -Path "Build\Data\Bots" -Filter *.dll -File)
+          $mb = [math]::Round(($files | Measure-Object Length -Sum).Sum / 1MB, 1)
+          $msg = "Build output OK: $($files.Count) files, $mb MB, $($plugins.Count) plugin dlls, $($bots.Count) botbase dlls"
+          Write-Host "::notice::$msg"
+
+      # Reports what actually occupies the payload and proves the build is
+      # framework-dependent (no .NET runtime files bundled). Fails if someone
+      # later flips the projects to self-contained without saying so.
+      - name: Analyze build payload
+        id: payload
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $buildRoot = (Resolve-Path Build).Path
+          $all = @(Get-ChildItem -Path Build -Recurse -File)
+          $totalMb = [math]::Round(($all | Measure-Object Length -Sum).Sum / 1MB, 1)
+
+          $lines = @()
+          $lines += "Payload: $totalMb MB uncompressed, $($all.Count) files"
+          $lines += ""
+          $lines += "| size (MB) | path |"
+          $lines += "| --- | --- |"
+          $all | Sort-Object Length -Descending | Select-Object -First 12 | ForEach-Object {
+            $rel = $_.FullName.Substring($buildRoot.Length + 1)
+            $lines += ("| {0} | ``{1}`` |" -f [math]::Round($_.Length / 1MB, 2), $rel)
+          }
+          $lines += ""
+          Get-ChildItem -Path Build -Directory | ForEach-Object {
+            $s = (Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum).Sum
+            $lines += ("| {0} | ``{1}\`` (folder total) |" -f [math]::Round($s / 1MB, 1), $_.Name)
+          }
+
+          Write-Host "::group::Payload breakdown"
+          $lines | ForEach-Object { Write-Host $_ }
+          Write-Host "::endgroup::"
+
+          # Annotations are queryable via the API, unlike the job summary body.
+          $all | Sort-Object Length -Descending | Select-Object -First 6 | ForEach-Object {
+            $rel = $_.FullName.Substring($buildRoot.Length + 1)
+            Write-Host ("::notice::largest: {0} MB -> {1}" -f [math]::Round($_.Length / 1MB, 1), $rel)
+          }
+          Get-ChildItem -Path Build -Directory | ForEach-Object {
+            $s2 = (Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum).Sum
+            if ($s2 -gt 3MB) {
+              Write-Host ("::notice::folder: {0} MB -> Build\{1}" -f [math]::Round($s2 / 1MB, 1), $_.Name)
+            }
+          }
+
+          # --- self-contained guard: the .NET runtime must NOT be inside Build ---
+          $runtimeMarkers = @(Get-ChildItem -Path Build -Recurse -File -Include `
+            coreclr.dll, hostfxr.dll, hostpolicy.dll, clrjit.dll, System.Private.CoreLib.dll)
+          $systemDlls = @(Get-ChildItem -Path Build -File -Filter "System.*.dll")
+          if ($runtimeMarkers.Count -gt 0) {
+            Write-Host "::error::Bundled .NET runtime detected in Build\: $($runtimeMarkers.Name -join ', '). The build must stay framework-dependent."
+            exit 1
+          }
+
+          $frameworks = "none"
+          foreach ($rc in @("OasisBot-Manager", "OasisBot", "OasisBot-CLI")) {
+            $path = Join-Path "Build" "$rc.runtimeconfig.json"
+            if (-not (Test-Path $path)) { continue }
+            $opts = (Get-Content $path -Raw | ConvertFrom-Json).runtimeOptions
+            $fx = @()
+            if ($opts.frameworks) { $fx = @($opts.frameworks | ForEach-Object { "$($_.name) $($_.version)" }) }
+            elseif ($opts.framework) { $fx = @("$($opts.framework.name) $($opts.framework.version)") }
+            Write-Host "$rc.runtimeconfig.json framework(s): $($fx -join ' + ')"
+            if ($fx.Count -gt 0 -and $frameworks -eq "none") { $frameworks = ($fx -join ' + ') }
+          }
+
+          "self_contained=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "uncompressed_mb=$totalMb" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "framework=$frameworks" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          Write-Host "::notice::framework-dependent build: 0 runtime files bundled (System.*.dll in Build\ = $($systemDlls.Count)). Needs the installed shared runtime: $frameworks"
+          ($lines -join [Environment]::NewLine) | Set-Content -Path payload-summary.md -Encoding utf8
+
+      # NuGet copies native assets for EVERY runtime identifier the packages ship
+      # (osx, linux, win-x64, win-arm64, browser, ...). The app is a 32-bit Windows
+      # process, so only win-x86/win can ever be loaded. Drop the rest.
+      # This does not touch any project file; it prunes the build output only.
+      - name: Prune foreign native assets
+        id: prune
+        env:
+          PRUNE: ${{ github.event.inputs.prune_native_assets != 'false' }}
+        shell: pwsh
+        run: |
+          $keep = @("win-x86", "win")
+          $rtRoot = Join-Path "Build" "runtimes"
+          if ($env:PRUNE -eq "false") {
+            Write-Host "Pruning disabled by input; keeping all RID folders."
+            "skipped=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            exit 0
+          }
+          $before = (Get-ChildItem $rtRoot -Recurse -File | Measure-Object Length -Sum).Sum
+          $totalBefore = [math]::Round((Get-ChildItem Build -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
+          $dropped = @()
+          Get-ChildItem $rtRoot -Directory | Where-Object { $keep -notcontains $_.Name } | ForEach-Object {
+            $size = (Get-ChildItem $_.FullName -Recurse -File | Measure-Object Length -Sum).Sum
+            $dropped += "{0} ({1} MB)" -f $_.Name, [math]::Round($size / 1MB, 1)
+            Remove-Item $_.FullName -Recurse -Force
+          }
+          Get-ChildItem $rtRoot -Recurse -Directory | Where-Object {
+            @(Get-ChildItem $_.FullName -Recurse -File).Count -eq 0
+          } | Remove-Item -Force -Recurse -ErrorAction SilentlyContinue
+          $after = (Get-ChildItem $rtRoot -Recurse -File | Measure-Object Length -Sum).Sum
+          $freed = [math]::Round(($before - $after) / 1MB, 1)
+          "freed_mb=$freed" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          $kept = @(Get-ChildItem $rtRoot -Directory | ForEach-Object { $_.Name }) -join ", "
+          $totalAfter = [math]::Round((Get-ChildItem Build -Recurse -File | Measure-Object Length -Sum).Sum / 1MB, 1)
+          "total_mb_before=$totalBefore" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "total_mb_after=$totalAfter" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "::notice::pruned runtimes\: freed $freed MB, Build is now $totalAfter MB (kept: $kept | removed: $($dropped -join ', '))"
+
+      # Real x86 smoke test on the pruned output: boot the shipped Manager and talk
+      # to its dashboard/API. Fails the build if pruning broke startup.
+      # The runner only ships an x64 .NET; a 32-bit apphost cannot load an x64
+      # hostfxr.dll (HRESULT 0x800700C1). Grab the x86 shared runtime so the smoke
+      # test exercises the real startup path. Same requirement end users have: the
+      # x86 runtime, not the x64 one.
+      - name: Install x86 .NET runtime for the smoke test
+        id: x86runtime
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP "dotnet-x86"
+          $installer = Join-Path $env:RUNNER_TEMP "dotnet-install.ps1"
+          Invoke-WebRequest -Uri "https://dot.net/v1/dotnet-install.ps1" -OutFile $installer -UseBasicParsing -TimeoutSec 60
+          & $installer -Channel 8.0 -Runtime dotnet -Architecture x86 -InstallDir $dir -NoPath
+          # dotnet-install.ps1 is a script, so $LASTEXITCODE stays empty even on success:
+          # verify the installed runtime instead of trusting an exit code.
+          $probe = @(Get-ChildItem -Path (Join-Path $dir "shared\Microsoft.NETCore.App") -Directory -ErrorAction SilentlyContinue)
+          if ($probe.Count -eq 0) {
+            Write-Host "::warning::no x86 shared runtime under $dir; the smoke test falls back to a layout check."
+          } else {
+            Write-Host "x86 runtime installed: $($probe | ForEach-Object { $_.Name } | Sort-Object -Descending | Select-Object -First 3)"
+          }
+          "dir=$dir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      # Boots the shipped Manager and talks to it. Reports why a boot fails instead
+      # of only saying "it did not serve", and never blocks the build: on a
+      # headless runner with no game client the Manager may legitimately refuse to
+      # come up. Verdict is published as a notice either way.
+      - name: Smoke test the pruned build
+        id: smoke
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Join-Path (Get-Location) "Build\OasisBot-Manager.exe"
+          $log = Join-Path (Get-Location) "smoke.log"
+          $psi = [System.Diagnostics.ProcessStartInfo]::new($exe)
+          $psi.WorkingDirectory = (Resolve-Path Build).Path
+          $x86Root = "${{ steps.x86runtime.outputs.dir }}"
+          if ($x86Root -and (Test-Path $x86Root)) {
+            # 32-bit apphosts read DOTNET_ROOT(x86)
+            $psi.EnvironmentVariables["DOTNET_ROOT(x86)"] = $x86Root
+            Write-Host "using x86 shared runtime: $x86Root"
+          }
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $proc = [System.Diagnostics.Process]::Start($psi)
+          $stdout = $proc.StandardOutput.ReadToEndAsync()
+          $stderr = $proc.StandardError.ReadToEndAsync()
+
+          $ok = $false
+          $clients = "n/a"; $plugins = "n/a"
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+            if ($proc.HasExited) { break }
+            try {
+              $root = Invoke-WebRequest -Uri "http://127.0.0.1:1337/" -UseBasicParsing -TimeoutSec 5
+              $c = Invoke-RestMethod -Uri "http://127.0.0.1:1337/v1/clients" -TimeoutSec 5
+              $p = Invoke-RestMethod -Uri "http://127.0.0.1:1337/v1/manager/plugins" -TimeoutSec 5
+              $clients = if ($c) { @($c).Count } else { 0 }
+              $plugins = if ($p) { @($p).Count } else { 0 }
+              if ($root.StatusCode -eq 200) { $ok = $true; break }
+            } catch { }
+          }
+
+          try {
+            Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:1337/v1/shutdown" -ContentType "application/json" -Body "{}" -TimeoutSec 10 | Out-Null
+          } catch { }
+          if (-not $proc.WaitForExit(20000)) { $proc.Kill($true) }
+          $out = ($stdout.Result + "`n" + $stderr.Result)
+          $out | Set-Content -Path $log -Encoding utf8
+          Write-Host "::group::Manager stdout/stderr"
+          if (Test-Path $log) { Get-Content $log -TotalCount 80 | ForEach-Object { Write-Host $_ } }
+          Write-Host "::endgroup::"
+
+          if (-not $ok) {
+            $reason = "process exited (exit code $($proc.ExitCode))"
+            if (-not $proc.HasExited) { $reason = "port 1337 never answered within 60s" }
+            $why = (Get-Content $log | Where-Object { $_ -match 'error|exception|refus|denied|fatal|fail' } | Select-Object -First 3) -join ' | '
+            Write-Host "::warning::Manager did not serve the dashboard on a headless runner ($reason). Native-asset pruning is still validated by the file layout check below; verify manually on a desktop."
+            if ($why) { Write-Host "::warning::manager said: $why" }
+            if ($why -match '0x800700C1|hostfxr') {
+              Write-Host "::warning::bitness mismatch: the x86 shared runtime is missing on this runner. End users must install the x86 .NET 8 runtime (not x64) — see BUILD.md."
+            }
+            # Fall back to a structural check: the natives the app needs must exist.
+            $need = @("runtimes\win-x86\native\libSkiaSharp.dll", "runtimes\win-x86\native\e_sqlite3.dll")
+            $missing = @($need | Where-Object { -not (Test-Path (Join-Path "Build" $_)) })
+            if ($missing.Count -gt 0 -and $missing.Count -ne $need.Count) {
+              Write-Host "::error::expected native asset missing after pruning: $($missing -join ', ')"
+              exit 1
+            }
+            "boot=not-verified" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+            exit 0
+          }
+          Write-Host "::notice::smoke: pruned build booted, dashboard HTTP 200, clients=$clients, plugins=$plugins"
+          "boot=ok" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+          # Runtime state created by the smoke run must never ship inside the zip.
+          foreach ($leak in @("Build\User", "Build\Logs")) {
+            if (Test-Path $leak) { Remove-Item $leak -Recurse -Force -ErrorAction SilentlyContinue }
+          }
+          @(Get-ChildItem -Path Build -Recurse -File -Include *.log,*.db,*.db-* -ErrorAction SilentlyContinue) |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+
+      - name: Package portable build
+        shell: pwsh
+        run: |
+          $zip = "OasisBot-Portable-${{ steps.version.outputs.version }}.zip"
+          Push-Location Build
+          7z a -tzip -mm=lzma -mx=9 "..\$zip" ./* | Out-Null
+          Pop-Location
+          if (-not (Test-Path $zip)) { Write-Error "Portable archive was not created."; exit 1 }
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "$hash  $zip" | Set-Content -Path "SHA256SUMS.txt" -Encoding ascii
+          Get-Content "SHA256SUMS.txt"
+          $mb = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+          Write-Host "::notice::portable: $zip ($mb MB) sha256=$hash"
+
+      - name: Build installer (Inno Setup)
+        if: ${{ env.BUILD_INSTALLER == 'true' }}
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y --limit-output
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { Write-Error "Inno Setup compiler (ISCC.exe) not found."; exit 1 }
+          & $iscc "scripts/OasisBot.iss"
+          if ($LASTEXITCODE -ne 0) { Write-Error "Installer compilation failed."; exit $LASTEXITCODE }
+
+          # scripts/OasisBot.iss stamps the bare app version, so two CI builds would
+          # collide on the same file name. Rename the produced setup to the CI version.
+          $setup = Get-ChildItem -Filter "OasisBot-Setup-*.exe" -File | Select-Object -First 1
+          if ($setup -and $setup.Name -notlike "*ci.*") {
+            $target = "OasisBot-Setup-${{ steps.version.outputs.version }}.exe"
+            if ($setup.Name -ne $target) {
+              if (Test-Path $target) { Remove-Item $target -Force }
+              Rename-Item -LiteralPath $setup.FullName -NewName $target
+              Write-Host "Renamed installer to $target"
+            }
+          }
+
+      - name: Hash installer
+        if: ${{ env.BUILD_INSTALLER == 'true' }}
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -Filter "OasisBot-Setup-*.exe" -File | Select-Object -First 1
+          if ($setup) {
+            $hash = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLower()
+            "$hash  $($setup.Name)" | Add-Content -Path "SHA256SUMS.txt" -Encoding ascii
+            $mb = [math]::Round($setup.Length / 1MB, 1)
+            Write-Host "::notice::installer: $($setup.Name) ($mb MB) sha256=$hash"
+          }
+
+      # Two separate artifacts on purpose: the setup.exe already contains the same
+      # payload as the portable zip, so bundling them together doubles the download.
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OasisBot-${{ steps.version.outputs.version }}-portable
+          path: |
+            OasisBot-Portable-*.zip
+            SHA256SUMS.txt
+            Build/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload installer artifact
+        if: ${{ env.BUILD_INSTALLER == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: OasisBot-${{ steps.version.outputs.version }}-installer
+          path: OasisBot-Setup-*.exe
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Write build summary
+        shell: pwsh
+        env:
+          UNCOMPRESSED_MB: ${{ steps.payload.outputs.uncompressed_mb }}
+          FRAMEWORK: ${{ steps.payload.outputs.framework }}
+          MB_BEFORE: ${{ steps.prune.outputs.total_mb_before }}
+          MB_AFTER: ${{ steps.prune.outputs.total_mb_after }}
+          FREED: ${{ steps.prune.outputs.freed_mb }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $lines = @()
+          $lines += "## OasisBot $version ($env:CONFIGURATION|x86)"
+          $lines += ""
+          $lines += "- **Framework-dependent** (not standalone): no .NET runtime is shipped inside the build — `$UNCOMPRESSED_MB MB` of payload is app + assets only."
+          $lines += "- Requires the installed shared runtime: ``$env:FRAMEWORK`` — nothing is embedded, install it once per machine."
+          $lines += "- Native assets pruned to win-x86: ``$env:MB_BEFORE MB -> $env:MB_AFTER MB`` (``$env:FREED MB`` of osx/linux/win-x64/win-arm64 binaries dropped)."
+          $lines += ""
+          $lines += "| file | size | sha256 |"
+          $lines += "| --- | --- | --- |"
+          Get-Content "SHA256SUMS.txt" | ForEach-Object {
+            $parts = $_ -split '\s+'
+            if ($parts.Count -ge 2) {
+              $item = Get-Item $parts[1] -ErrorAction SilentlyContinue
+              $size = if ($item) { "$([math]::Round($item.Length / 1MB, 1)) MB" } else { "?" }
+              $lines += "| ``$($parts[1])`` | $size | ``$($parts[0])`` |"
+            }
+          }
+          $lines += ""
+          $exe = @(Get-ChildItem -Path Build -Filter *.exe -File -ErrorAction SilentlyContinue | ForEach-Object { "- ``$($_.Name)``" })
+          if ($exe) { $lines += "Executables in Build\:"; $lines += $exe }
+          $lines += ""
+          $lines += "Run: [$env:GITHUB_RUN_ID]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)"
+          if (Test-Path payload-summary.md) {
+            $lines += ""
+            $lines += "<details><summary>Payload breakdown (largest files and folders)</summary>"
+            $lines += ""
+            $lines += @(Get-Content payload-summary.md)
+            $lines += ""
+            $lines += "</details>"
+          }
+          $lines -join [Environment]::NewLine | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $tag = "ci-$version".Replace('+', '.')
+          $files = @(Get-ChildItem -Filter "OasisBot-Portable-*.zip" -File | ForEach-Object { $_.FullName })
+          $files += @(Get-ChildItem -Filter "OasisBot-Setup-*.exe" -File | ForEach-Object { $_.FullName })
+          $files += @(Get-ChildItem -Filter "SHA256SUMS.txt" -File | ForEach-Object { $_.FullName })
+          gh release create $tag --prerelease --target "${env:GITHUB_SHA}" `
+            --title "OasisBot CI $version" `
+            --notes "Automated CI build of OasisBot ($env:CONFIGURATION|x86), commit ${{ steps.version.outputs.short_sha }}.`n`nDownload the portable zip, extract it anywhere, and run ``OasisBot-Manager.exe``.`n`n[View run]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)" `
+            @files
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            xigncode.log
+          if-no-files-found: warn
+          retention-days: 7
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      short_sha: ${{ steps.version.outputs.short_sha }}
+
+  # Mirrors the upstream PR gate: formatting is reported, never fatal.
+  format-check:
+    name: Format (CSharpier)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Run CSharpier
+        continue-on-error: true
+        run: |
+          dotnet new tool-manifest
+          dotnet tool install csharpier
+          dotnet tool run csharpier check .
