@@ -349,7 +349,14 @@ jobs:
           $installer = Join-Path $env:RUNNER_TEMP "dotnet-install.ps1"
           Invoke-WebRequest -Uri "https://dot.net/v1/dotnet-install.ps1" -OutFile $installer -UseBasicParsing -TimeoutSec 60
           & $installer -Channel 8.0 -Runtime dotnet -Architecture x86 -InstallDir $dir -NoPath
-          if ($LASTEXITCODE -ne 0) { Write-Host "::warning::x86 runtime install failed (exit $LASTEXITCODE); the smoke test will fall back to a layout check." }
+          # dotnet-install.ps1 is a script, so $LASTEXITCODE stays empty even on success:
+          # verify the installed runtime instead of trusting an exit code.
+          $probe = @(Get-ChildItem -Path (Join-Path $dir "shared\Microsoft.NETCore.App") -Directory -ErrorAction SilentlyContinue)
+          if ($probe.Count -eq 0) {
+            Write-Host "::warning::no x86 shared runtime under $dir; the smoke test falls back to a layout check."
+          } else {
+            Write-Host "x86 runtime installed: $($probe | ForEach-Object { $_.Name } | Sort-Object -Descending | Select-Object -First 3)"
+          }
           "dir=$dir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
 
       # Boots the shipped Manager and talks to it. Reports why a boot fails instead

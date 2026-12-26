@@ -8,7 +8,7 @@ A build-ready copy of **OasisBot v3** (`2.10.1`). Full provenance in
 | Upstream | [Silkroad-Developer-Community/OasisBot](https://github.com/Silkroad-Developer-Community/OasisBot), branch `v3` |
 | Imported commit | `21a5d0e` |
 | CI build | Actions → **Build** ([`.github/workflows/build.yml`](.github/workflows/build.yml)) → portable zip + optional installer |
-| Runtime | Windows x86, .NET 8 — start `Build\OasisBot-Manager.exe` as admin, then open `http://127.0.0.1:1337` |
+| Runtime | Windows x86 + the **x86** .NET 8 shared runtime (framework-dependent, nothing bundled) — start `Build\OasisBot-Manager.exe` as admin, then open `http://127.0.0.1:1337` |
 | License | AGPL-3.0-only |
 
 Everything below is the original upstream note for the `v3` branch — read it, it
