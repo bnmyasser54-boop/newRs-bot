@@ -1,0 +1,271 @@
+name: Build
+
+# Builds OasisBot (v3 branch sources) on a Windows runner and publishes the
+# result as an Actions artifact (portable zip) and, optionally, an installer.
+#
+# The project is Windows-only by design: it targets x86, uses kernel32 P/Invoke,
+# builds a Win32 native host and downloads the Windows-embedded Python runtime.
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: "MSBuild configuration"
+        required: true
+        type: choice
+        default: Release
+        options:
+          - Release
+          - Debug
+      build_installer:
+        description: "Also build the Inno Setup installer"
+        required: true
+        type: boolean
+        default: true
+      publish_release:
+        description: "Publish the result as a GitHub Release (prerelease)"
+        required: true
+        type: boolean
+        default: false
+      dotnet_version:
+        description: ".NET SDK version used for restore"
+        required: false
+        type: string
+        default: "8.0.x"
+  push:
+    branches:
+      - main
+      - v3
+  pull_request:
+    branches:
+      - main
+      - v3
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: OasisBot (${{ github.event.inputs.configuration || 'Release' }} / x86)
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    env:
+      CONFIGURATION: ${{ github.event.inputs.configuration || 'Release' }}
+      SOLUTION: OasisBot.sln
+      LUCIDE_VERSION: 1.94.0
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ github.event.inputs.dotnet_version || '8.0.x' }}
+
+      - name: Setup MSBuild.exe
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            ${{ runner.os }}-nuget-
+
+      - name: Resolve build version
+        id: version
+        shell: pwsh
+        run: |
+          $csproj = "Application/OasisBot/OasisBot.csproj"
+          $raw = Get-Content -Raw -LiteralPath $csproj
+          $match = [regex]::Match($raw, "<InformationalVersion>(.*?)</InformationalVersion>")
+          if (-not $match.Success) {
+            $match = [regex]::Match($raw, "<AssemblyVersion>(.*?)</AssemblyVersion>")
+          }
+          $base = if ($match.Success) { $match.Groups[1].Value.Trim() } else { "0.0.0" }
+          $sha = (git rev-parse --short=7 HEAD).Trim()
+          $version = "$base-ci.$env:GITHUB_RUN_NUMBER+$sha"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "base_version=$base" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "short_sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building OasisBot $version ($env:CONFIGURATION|x86)"
+
+      - name: Handle dependencies
+        run: dotnet restore $env:SOLUTION
+
+      - name: Build solution
+        shell: pwsh
+        run: |
+          msbuild $env:SOLUTION /p:Configuration=$env:CONFIGURATION /p:Platform=x86 /m /nologo /v:minimal `
+            /fl "/p:LogFilePath=build.log;Summary;Verbosity=normal"
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::MSBuild failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+
+      - name: Build native Xigncode host (Win32)
+        shell: pwsh
+        run: |
+          msbuild "Library/RSBot.XigncodeHost/XigncodeHost.vcxproj" /p:Configuration=$env:CONFIGURATION /p:Platform=Win32 /m /nologo /v:minimal
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::XigncodeHost build failed with exit code $LASTEXITCODE"
+            exit $LASTEXITCODE
+          }
+
+      - name: Deploy dashboard assets
+        shell: pwsh
+        run: |
+          $dashboardSource = Join-Path $PWD "Application\Manager\wwwroot"
+          $dashboardDirectory = Join-Path $PWD "Build\wwwroot"
+          New-Item -ItemType Directory -Path $dashboardDirectory -Force | Out-Null
+          Copy-Item -Path (Join-Path $dashboardSource "*") -Destination $dashboardDirectory -Recurse -Force -ErrorAction Stop
+
+          $lucidePath = Join-Path $dashboardDirectory "assets\lucide.min.js"
+          if (-not (Test-Path $lucidePath)) {
+            New-Item -ItemType Directory -Path (Split-Path $lucidePath -Parent) -Force | Out-Null
+            Invoke-WebRequest `
+              -Uri "https://unpkg.com/lucide@$env:LUCIDE_VERSION/dist/umd/lucide.min.js" `
+              -OutFile $lucidePath -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+          }
+
+      - name: Stamp build info
+        shell: pwsh
+        env:
+          BUILD_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $branch = if ([string]::IsNullOrEmpty($env:GITHUB_HEAD_REF)) { $env:GITHUB_REF_NAME } else { $env:GITHUB_HEAD_REF }
+          $commit = (git rev-parse HEAD).Trim()
+          $builtAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss")
+          $runUrl = "$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
+          $nl = [Environment]::NewLine
+          $info = @(
+            "product=OasisBot",
+            "version=$env:BUILD_VERSION",
+            "configuration=$env:CONFIGURATION",
+            "platform=x86",
+            "branch=$branch",
+            "commit=$commit",
+            "runner=$env:RUNNER_OS $env:RUNNER_ARCH",
+            "built_at_utc=${builtAt}Z",
+            "run_url=$runUrl"
+          ) -join $nl
+          Set-Content -Path "Build\BUILD-INFO.txt" -Value $info -Encoding utf8
+          Get-Content "Build\BUILD-INFO.txt"
+
+      - name: Package portable build
+        shell: pwsh
+        run: |
+          $zip = "OasisBot-Portable-${{ steps.version.outputs.version }}.zip"
+          Push-Location Build
+          7z a -tzip -mm=lzma -mx=9 "..\$zip" ./* | Out-Null
+          Pop-Location
+          if (-not (Test-Path $zip)) { Write-Error "Portable archive was not created."; exit 1 }
+          $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
+          "$hash  $zip" | Set-Content -Path "SHA256SUMS.txt" -Encoding ascii
+          Get-Content "SHA256SUMS.txt"
+
+      - name: Build installer (Inno Setup)
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_installer == 'true' }}
+        shell: pwsh
+        run: |
+          $iscc = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y --limit-output
+            $iscc = @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "${env:ProgramFiles}\Inno Setup 6\ISCC.exe"
+            ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) { Write-Error "Inno Setup compiler (ISCC.exe) not found."; exit 1 }
+          & $iscc "scripts/OasisBot.iss"
+          if ($LASTEXITCODE -ne 0) { Write-Error "Installer compilation failed."; exit $LASTEXITCODE }
+
+      - name: Hash installer
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_installer == 'true' }}
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem -Filter "OasisBot-Setup-*.exe" -File | Select-Object -First 1
+          if ($setup) {
+            $hash = (Get-FileHash -Algorithm SHA256 $setup.FullName).Hash.ToLower()
+            "$hash  $($setup.Name)" | Add-Content -Path "SHA256SUMS.txt" -Encoding ascii
+          }
+
+      - name: Upload portable artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OasisBot-Portable-${{ steps.version.outputs.version }}
+          path: |
+            OasisBot-Portable-*.zip
+            SHA256SUMS.txt
+            Build/BUILD-INFO.txt
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload installer artifact
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.build_installer == 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: OasisBot-Setup-${{ steps.version.outputs.version }}
+          path: OasisBot-Setup-*.exe
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.publish_release == 'true' }}
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $version = "${{ steps.version.outputs.version }}"
+          $tag = "ci-$version".Replace('+', '.')
+          $files = @(Get-ChildItem -Filter "OasisBot-Portable-*.zip" -File | ForEach-Object { $_.FullName })
+          $files += @(Get-ChildItem -Filter "OasisBot-Setup-*.exe" -File | ForEach-Object { $_.FullName })
+          $files += @(Get-ChildItem -Filter "SHA256SUMS.txt" -File | ForEach-Object { $_.FullName })
+          gh release create $tag --prerelease --target "${env:GITHUB_SHA}" `
+            --title "OasisBot CI $version" `
+            --notes "Automated CI build of OasisBot ($env:CONFIGURATION|x86), commit ${{ steps.version.outputs.short_sha }}.`n`nDownload the portable zip, extract it anywhere, and run ``OasisBot-Manager.exe``.`n`n[View run]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID)" `
+            @files
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      short_sha: ${{ steps.version.outputs.short_sha }}
+
+  # Mirrors the upstream PR gate: formatting is reported, never fatal.
+  format-check:
+    name: Format (CSharpier)
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Install .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Run CSharpier
+        run: |
+          dotnet new tool-manifest
+          dotnet tool install csharpier
+          dotnet tool run csharpier check .

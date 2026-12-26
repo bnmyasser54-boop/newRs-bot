@@ -1,0 +1,116 @@
+# Building OasisBot (v3) — newRs-bot
+
+This repository holds the **OasisBot v3** sources (see [UPSTREAM.md](UPSTREAM.md)).
+Everything below describes how an actual build is produced.
+
+## Why builds run on Windows
+
+The v3 branch is Windows-only, and it stays that way regardless of the SDK used:
+
+| Requirement | Where it comes from |
+| --- | --- |
+| `PlatformTarget=x86` on every C# project | all `.csproj` files |
+| Win32 native host project (`XigncodeHost.vcxproj`) | `Library/RSBot.XigncodeHost` |
+| `kernel32.dll` P/Invoke, process attachment to `sro_client.exe` | `Library/RSBot.Core/Components/Vtc*` |
+| Embedded **Windows** CPython runtime downloaded at build time (`python-*-embed-win32.zip`) | `Plugins/OasisBot.Python` → `scripts/download_python.ps1` |
+| Inno Setup installer | `scripts/OasisBot.iss` |
+
+A Linux/macOS machine can restore and *compile* the managed projects (with
+`EnableWindowsTargeting`), but the result cannot attach to or drive the game
+client, and the native + Python steps have no Linux equivalent. So the shipped
+build is always produced by a Windows runner.
+
+## 1. CI build (recommended — no local toolchain needed)
+
+Workflow: [`.github/workflows/build.yml`](.github/workflows/build.yml) — name **Build**.
+
+1. Open the repository on GitHub → **Actions** → **Build** → **Run workflow**.
+2. Choose the inputs:
+   - `configuration`: `Release` (default) or `Debug`
+   - `build_installer`: also compile `OasisBot-Setup-<version>.exe` with Inno Setup
+   - `publish_release`: also create a **prerelease** on GitHub holding the zips
+3. Wait for the job, then grab the output:
+   - **Artifacts** section of the run: `OasisBot-Portable-<version>` (zip + `SHA256SUMS.txt` + `Build/BUILD-INFO.txt`)
+   - or, if `publish_release` was ticked, the release page has permanent links.
+
+What the workflow does, in order:
+
+```
+dotnet restore OasisBot.sln
+msbuild OasisBot.sln               /p:Configuration=<cfg> /p:Platform=x86
+msbuild XigncodeHost.vcxproj       /p:Configuration=<cfg> /p:Platform=Win32
+copy Application/Manager/wwwroot -> Build/wwwroot (+ pinned lucide.min.js)
+stamp Build/BUILD-INFO.txt, zip Build/ -> OasisBot-Portable-<version>.zip, SHA-256
+[optional] ISCC scripts/OasisBot.iss -> OasisBot-Setup-<version>.exe
+[optional] gh release create ci-<version> --prerelease
+```
+
+`push`/`pull_request` on `main` or `v3` also build (no installer, no release) so
+the branch never silently breaks. If a build fails, download the `build-log`
+artifact — it is MSBuild's `build.log`.
+
+## 2. Local build on Windows
+
+Prerequisites: Visual Studio 2022 with the *.NET desktop development* **and**
+*Desktop development with C++* workloads, plus the .NET 8 SDK. The repo's own
+`AGENTS.md` forbids `dotnet build`, and this project follows that — MSBuild only.
+
+```powershell
+# from the repository root
+powershell -ExecutionPolicy Bypass .\scripts\build.ps1 -Configuration Release -Clean -DoNotStart
+```
+
+| Flag | Effect |
+| --- | --- |
+| `-Clean` | wipes `Build\` first, preserving `Build\User\` |
+| `-Configuration Debug\|Release` | which configuration to compile |
+| `-DoNotStart` | do not launch `OasisBot-Manager.exe` after building |
+
+Without `-DoNotStart` the script starts the Manager for you. For a manual build:
+
+```powershell
+dotnet restore OasisBot.sln
+msbuild .\OasisBot.sln /p:Configuration=Release /p:Platform=x86
+msbuild .\Library\RSBot.XigncodeHost\XigncodeHost.vcxproj /p:Configuration=Release /p:Platform=Win32
+xcopy /E /Y .\Application\Manager\wwwroot\* .\Build\wwwroot\
+```
+
+For the installer only:
+
+```powershell
+& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" scripts\OasisBot.iss
+```
+
+## What a successful build produces
+
+```
+Build\
+├── OasisBot-Manager.exe     # the entry point: hosts the web dashboard + workers
+├── OasisBot.exe             # per-account worker
+├── OasisBot-CLI.exe         # script runner
+├── BUILD-INFO.txt           # written by CI: version, commit, date, run URL
+├── wwwroot\                 # dashboard assets (served at http://127.0.0.1:1337)
+├── Data\
+│   ├── Scripts\             # town loop scripts (.rbs) from Dependencies\
+│   ├── navigation_linkage.json
+│   ├── Plugins\             # plugin DLLs, incl. OasisBot.Python
+│   └── Python\PyRuntime\    # embedded Windows CPython runtime
+└── User\                    # profiles, autologin, configs, Logs\ (created at runtime)
+```
+
+Run `OasisBot-Manager.exe` **as administrator** — it needs to attach to the game
+process — then open `http://127.0.0.1:1337`.
+
+## Versioning
+
+The version comes from `<InformationalVersion>` in
+`Application/OasisBot/OasisBot.csproj` (currently `2.10.1`). CI appends
+`-ci.<run number>+<short sha>` so builds are distinguishable; releases use
+`scripts/versioner.py --version x.y.z` exactly like upstream.
+
+## Known gaps in v3
+
+The upstream branch states plainly that it is experimental — no migrations, no
+login encryption, and views for Alchemy/Trade/Lure/Quest/ServerInfo are not
+implemented yet. Treat the output as a development build, and keep it away from
+accounts you care about. Details in `README.md` ("BEWARE").
