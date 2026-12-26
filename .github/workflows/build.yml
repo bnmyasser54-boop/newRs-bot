@@ -36,6 +36,7 @@ on:
     branches:
       - main
       - v3
+      - 'arena/**'
   pull_request:
     branches:
       - main
